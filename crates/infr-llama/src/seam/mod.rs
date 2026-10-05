@@ -779,13 +779,13 @@ pub(crate) fn generate_dense_vulkan_session(
         }
         vk.release_moe_load_reservation();
     }
-    let out = out?;
     // INFR_PAGER_STATS=1: cumulative hit/miss/eviction counters since this pager was installed
     // (persists across calls on the same session — see `MoePagerSession`). A no-op when no paged
     // model is loaded. Printed every call rather than gated to "last call only" since neither the
     // CLI's run/serve loop nor this function know which call is the process's last one.
     vk.print_moe_pager_stats();
     vk.print_dense_pager_stats();
+    let out = out?;
     Ok(out)
 }
 
@@ -909,9 +909,9 @@ pub(crate) fn generate_dense_vulkan_parallel_prefill_session(
         }
         vk.release_moe_load_reservation();
     }
-    let out = out?;
     vk.print_moe_pager_stats();
     vk.print_dense_pager_stats();
+    let out = out?;
     Ok(out)
 }
 

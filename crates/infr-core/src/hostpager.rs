@@ -467,6 +467,32 @@ pub struct InclusiveHostCache {
     bytes_promoted: AtomicU64,
 }
 
+/// A hit-only borrow from an inclusive RAM cache. It pins the slot while the caller reads the
+/// bytes, without admitting an SSD block or exposing the arena allocation itself.
+struct InclusiveHostPin<'a> {
+    cache: &'a InclusiveHostCache,
+    id: BlockId,
+    bytes: &'a [u8],
+}
+
+impl std::ops::Deref for InclusiveHostPin<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        self.bytes
+    }
+}
+
+impl Drop for InclusiveHostPin<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.cache.inner.lock().unwrap();
+        inner
+            .pager
+            .as_mut()
+            .expect("a resident inclusive host pin has a RAM pager")
+            .unpin(self.id);
+    }
+}
+
 /// One bounded RAM/SSD tier containing every uniform expert size class for a model.
 ///
 /// The tier owns capacity planning and class lookup; each [`InclusiveHostCache`] keeps its existing
@@ -625,6 +651,28 @@ impl InclusiveHostCache {
             Some(SlotState::Ready) => InclusiveBlockState::Ready,
             None => InclusiveBlockState::Absent,
         })
+    }
+
+    /// Borrow a block only when it is already resident in this RAM cache. Unlike `pin`, this
+    /// never waits for a load or reads from SSD, which lets optional CPU work fall back cleanly
+    /// when a selected expert is not immediately available.
+    pub fn with_resident_block<R>(&self, id: BlockId, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let (slot, len) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.state.get(&id) != Some(&SlotState::Ready) {
+                return None;
+            }
+            let len = inner.descs.get(&id)?.nbytes();
+            let slot = inner.pager.as_mut()?.pin_if_resident(id)?;
+            (slot, len)
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(self.arena.slot_ptr(slot, len), len) };
+        let pin = InclusiveHostPin {
+            cache: self,
+            id,
+            bytes,
+        };
+        Some(f(&pin))
     }
 
     /// Best-effort SSD-to-RAM prefetch inserted at the cold end of the host LRU.

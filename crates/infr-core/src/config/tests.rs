@@ -133,6 +133,10 @@ fn default_config_matches_documented_defaults() {
     assert_eq!(d.kernels.vulkan.flash_min_rows, 24);
     assert_eq!(d.kernels.vulkan.moe_small_m, 8);
     assert_eq!(d.kernels.vulkan.canvas_chunk_n, 3);
+    assert!(!d.kernels.vulkan.cpu_assist);
+    assert_eq!(d.kernels.vulkan.cpu_assist_gemv, "raw");
+    assert_eq!(d.kernels.vulkan.cpu_assist_threads, 0);
+    assert_eq!(d.kernels.vulkan.cpu_assist_max_miss, 1);
     assert!(
         d.kernels.vulkan.delta_strided,
         "single-token Vulkan decode should use the copy-free DeltaNet path by default"
@@ -173,6 +177,20 @@ fn default_config_matches_documented_defaults() {
     assert!(d.spec.mtp_ple_overlap);
     assert_eq!(d.spec.k, 6);
     assert_eq!(d.spec.decode_chain, 8);
+}
+
+#[test]
+fn cpu_assist_experiment_knobs_accept_config_overrides() {
+    let cfg = Config::load_from_layers(&[cli_layer(&[
+        "kernels.vulkan.cpu_assist=true",
+        "kernels.vulkan.cpu_assist_gemv=q8dot",
+        "kernels.vulkan.cpu_assist_threads=6",
+        "kernels.vulkan.cpu_assist_max_miss=2",
+    ])]);
+    assert!(cfg.kernels.vulkan.cpu_assist);
+    assert_eq!(cfg.kernels.vulkan.cpu_assist_gemv, "q8dot");
+    assert_eq!(cfg.kernels.vulkan.cpu_assist_threads, 6);
+    assert_eq!(cfg.kernels.vulkan.cpu_assist_max_miss, 2);
 }
 
 #[test]

@@ -670,6 +670,8 @@ struct VulkanShared {
     /// pager's one existing allocation; it does not create a GTT mirror or consume the VRAM budget.
     external_memory_host: Option<ash::ext::external_memory_host::Device>,
     host_import_alignment: usize,
+    /// Total host allocation bytes successfully imported as Vulkan-visible memory this session.
+    host_dma_imported_bytes: AtomicU64,
     /// A platform safety ceiling for external host-memory aliases. This limits only the DMA view;
     /// the complete RAM pager store remains available through direct/staged uploads.
     host_dma_import_limit: Option<usize>,
@@ -4170,6 +4172,7 @@ impl VulkanBackend {
                 has_dma_buf: has_ext_mem_dma_buf,
                 external_memory_host,
                 host_import_alignment,
+                host_dma_imported_bytes: AtomicU64::new(0),
                 host_dma_import_limit: crate::caps::host_dma_import_limit(
                     device_probe.vendor_id,
                     cfg!(target_os = "windows"),
@@ -4369,6 +4372,9 @@ impl VulkanBackend {
             .iter()
             .map(|state| state.offset.min(state.logical_len))
             .sum();
+        self.shared
+            .host_dma_imported_bytes
+            .store(total_imported as u64, Ordering::Relaxed);
         if let Some(err) = limit_error {
             tracing::warn!(
                 "[infr] host DMA import reached the driver limit at {:.2}/{:.2} GiB ({err}); remaining RAM uses the arena's direct/staged upload fallback",
@@ -4774,6 +4780,17 @@ impl VulkanBackend {
         if let Some(s) = self.moe_pager.lock().unwrap().as_ref() {
             s.print_stats_if_enabled();
         }
+        let stats = infr_core::pager_profile::snapshot();
+        tracing::info!(
+            "PAGER STATS: readback_us_total={} ring_starve_events={} ring_wait_us_total={} ring_bytes=unavailable host_dma_import_gib={:.3} submit_split_submits={} submit_split_dispatches={}",
+            stats.paging_sync_wait_ns / 1_000,
+            stats.staging_waits,
+            stats.staging_wait_ns / 1_000,
+            self.shared.host_dma_imported_bytes.load(Ordering::Relaxed) as f64
+                / (1u64 << 30) as f64,
+            stats.splitter_result_submits,
+            stats.splitter_result_dispatches,
+        );
     }
 
     /// Locked access to the paged-MoE session for the adapter's `execute_static` — `pub(crate)`

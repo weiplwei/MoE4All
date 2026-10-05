@@ -475,6 +475,16 @@ cfg_struct! {
         /// adapter and `is_err()` in the llama runner; ONE field, the llama site becomes
         /// `!cfg.no_replay`.
         no_replay: bool = false,
+        /// Experimental, decode-only CPU execution for host-RAM-resident MoE experts. Disabled by
+        /// default; prefill, SSD-backed experts, and unsupported MoE shapes keep the Vulkan path.
+        cpu_assist: bool = false,
+        /// Experimental CPU MoE expert GEMV implementation: `raw` preserves legacy F32 math;
+        /// `q8dot` quantizes activations and uses the matching integer-dot kernels when supported.
+        cpu_assist_gemv: String = "raw".into(),
+        /// Worker count for CPU-assisted expert GEMVs; zero uses Rayon’s configured default.
+        cpu_assist_threads: usize = 0,
+        /// Maximum number of routed misses delegated to CPU per decode layer.
+        cpu_assist_max_miss: usize = 1,
         /// `INFR_NO_GPU_POS` (inverted). Also read in `infr-llama`'s runner.
         gpu_pos: bool = true,
         /// `INFR_NO_FUSE_ADD` (inverted) — reaches the shared fusion pass as

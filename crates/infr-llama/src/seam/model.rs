@@ -1229,13 +1229,30 @@ impl SeamModel {
         max_new: usize,
         on_id: impl FnMut(u32),
     ) -> Result<Vec<u32>> {
-        let vk = infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
+        self.generate_vulkan_ids_with_engine_config(
+            self.ecfg.clone(),
+            prompt_tokens,
+            max_new,
+            on_id,
+        )
+    }
+
+    /// Token-level Vulkan greedy generation with an explicit engine config. This is primarily for
+    /// controlled A/B parity checks where one model mapping is reused while backend knobs differ.
+    pub fn generate_vulkan_ids_with_engine_config(
+        &self,
+        ecfg: std::sync::Arc<crate::EngineConfig>,
+        prompt_tokens: &[u32],
+        max_new: usize,
+        on_id: impl FnMut(u32),
+    ) -> Result<Vec<u32>> {
+        let vk = infr_vulkan::VulkanBackend::new_with(ecfg.clone())
             .map_err(|e| anyhow!("vulkan init: {e}"))?;
         let (generated, _stats) = crate::seam::generate_dense_vulkan(
             &vk,
             &self.gguf,
             &self.cfg,
-            &self.ecfg,
+            &ecfg,
             self.embd(),
             self.per_layer_embd.as_ref(),
             prompt_tokens,

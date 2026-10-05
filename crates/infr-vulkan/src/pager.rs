@@ -1874,6 +1874,20 @@ pub struct MoePagerSession {
     /// Unified runtime claims may retire other Expert filler, but moving one of these slots would
     /// leave the immutable tape address pointing at its former contents.
     frozen_lut_slots: HashSet<ExpertSlotId>,
+    cpu_assisted_experts: u64,
+    cpu_assisted_layer_steps: u64,
+    cpu_assist_probes: u64,
+    cpu_assist_shape_candidates: u64,
+    cpu_assist_shape_rejected: u64,
+    cpu_assist_policy_skipped: u64,
+    cpu_assist_host_ready_candidates: u64,
+    cpu_assist_host_unready_candidates: u64,
+    cpu_assist_gemv_fallback_experts: u64,
+    cpu_assist_readback_sync_us_total: u64,
+    cpu_assist_readback_sync_us_max: u64,
+    cpu_assist_gemv_us: Vec<u64>,
+    cpu_assist_extra_dispatch_ns_total: u64,
+    cpu_assist_enabled: bool,
     print_stats: bool,
     trace: Option<PagerTrace>,
     /// Physical interpretation of every pool arena. Prefill owns slot 0..n_expert as one
@@ -1990,6 +2004,17 @@ fn ring_region_bytes(total: usize, slots: usize, min_slot_bytes: usize) -> usize
 
 impl MoePagerSession {
     pub fn new(vk: &VulkanBackend, layout: MoePagerLayout) -> Result<Self> {
+        if vk.cfg().kernels.vulkan.cpu_assist
+            && !matches!(
+                vk.cfg().kernels.vulkan.cpu_assist_gemv.as_str(),
+                "raw" | "q8dot"
+            )
+        {
+            return Err(be(format!(
+                "unsupported kernels.vulkan.cpu_assist_gemv value {:?}; expected raw or q8dot",
+                vk.cfg().kernels.vulkan.cpu_assist_gemv
+            )));
+        }
         let load_reservation = vk.alloc_load_vram_reservation(layout.load_reserve_bytes)?;
         if layout.load_reserve_bytes > 0 {
             tracing::info!(
@@ -2141,6 +2166,20 @@ impl MoePagerSession {
             tape,
             tape_words,
             frozen_lut_slots: HashSet::new(),
+            cpu_assisted_experts: 0,
+            cpu_assisted_layer_steps: 0,
+            cpu_assist_probes: 0,
+            cpu_assist_shape_candidates: 0,
+            cpu_assist_shape_rejected: 0,
+            cpu_assist_policy_skipped: 0,
+            cpu_assist_host_ready_candidates: 0,
+            cpu_assist_host_unready_candidates: 0,
+            cpu_assist_gemv_fallback_experts: 0,
+            cpu_assist_readback_sync_us_total: 0,
+            cpu_assist_readback_sync_us_max: 0,
+            cpu_assist_gemv_us: Vec::new(),
+            cpu_assist_extra_dispatch_ns_total: 0,
+            cpu_assist_enabled: vk.cfg().kernels.vulkan.cpu_assist,
             print_stats: vk.cfg().paging.stats,
             trace: vk.cfg().paging.trace.clone().map(PagerTrace::new),
             mode: MoeArenaMode::DecodeLru,
@@ -3057,6 +3096,119 @@ impl MoePagerSession {
         Ok(source.layer_base / n_expert as u32)
     }
 
+    /// Whether one routed expert's three separate FFN banks are immediately readable from host
+    /// RAM. CPU assist deliberately skips SSD/absent host-tier blocks; the ordinary GPU promotion
+    /// path remains responsible for those.
+    pub(crate) fn cpu_expert_triplet_ready(
+        &self,
+        gate_id: usize,
+        up_id: usize,
+        down_id: usize,
+        expert: u32,
+    ) -> Result<bool> {
+        for buf_id in [gate_id, up_id, down_id] {
+            let (_, pool_idx, source) = self
+                .sources
+                .get(&buf_id)
+                .ok_or_else(|| be("CPU assist named an unregistered expert bank"))?;
+            if source.stride_bytes == 0
+                || (expert as usize)
+                    .checked_mul(source.stride_bytes)
+                    .and_then(|offset| offset.checked_add(source.stride_bytes))
+                    .is_none_or(|end| end > source.bank_bytes)
+            {
+                return Err(be("CPU assist expert offset exceeds its registered bank"));
+            }
+            if source.host_chunk.is_some() {
+                continue;
+            }
+            let Some(host) = self.pools[*pool_idx].host.as_ref() else {
+                return Ok(false);
+            };
+            if host.block_state(source.block_base + expert)? != InclusiveBlockState::Ready {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Borrow three separate expert-bank slices without copying them. A full-RAM session borrows
+    /// its permanent host store; a bounded host tier uses hit-only pins so this helper never turns
+    /// CPU assist into an accidental SSD read. The closure runs while those pins are held.
+    pub(crate) fn with_cpu_expert_triplet<R>(
+        &self,
+        gate_id: usize,
+        up_id: usize,
+        down_id: usize,
+        expert: u32,
+        f: impl FnOnce(&[u8], &[u8], &[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        struct Source {
+            pool_idx: usize,
+            chunk: Option<usize>,
+            offset: usize,
+            len: usize,
+            block: BlockId,
+        }
+
+        let mut sources = Vec::with_capacity(3);
+        for buf_id in [gate_id, up_id, down_id] {
+            let (_, pool_idx, source) = self
+                .sources
+                .get(&buf_id)
+                .ok_or_else(|| be("CPU assist named an unregistered expert bank"))?;
+            let expert_offset = (expert as usize)
+                .checked_mul(source.stride_bytes)
+                .ok_or_else(|| be("CPU assist expert offset overflow"))?;
+            let offset = source
+                .host_offset
+                .checked_add(expert_offset)
+                .ok_or_else(|| be("CPU assist host offset overflow"))?;
+            if source.stride_bytes == 0
+                || expert_offset
+                    .checked_add(source.stride_bytes)
+                    .is_none_or(|end| end > source.bank_bytes)
+            {
+                return Err(be("CPU assist expert offset exceeds its registered bank"));
+            }
+            sources.push(Source {
+                pool_idx: *pool_idx,
+                chunk: source.host_chunk,
+                offset,
+                len: source.stride_bytes,
+                block: source.block_base + expert,
+            });
+        }
+
+        fn with_source<R>(
+            session: &MoePagerSession,
+            source: &Source,
+            f: impl FnOnce(&[u8]) -> R,
+        ) -> Option<R> {
+            if let Some(chunk) = source.chunk {
+                let bytes = session
+                    .host_store
+                    .get(chunk)?
+                    .range(source.offset, source.len)?;
+                return Some(f(bytes));
+            }
+            session.pools[source.pool_idx]
+                .host
+                .as_ref()?
+                .with_resident_block(source.block, f)
+        }
+
+        let result = with_source(self, &sources[0], |gate| {
+            with_source(self, &sources[1], |up| {
+                with_source(self, &sources[2], |down| f(gate, up, down))
+            })
+        });
+        match result {
+            Some(Some(Some(result))) => result.map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// Whether ALL `n_expert` experts of `buf_id`'s layer are resident in its pool — the
     /// no-readback inline gate for a small-m (decode) layer: when true, any routing the GPU
     /// picks is covered, so the host needs no routing knowledge at all.
@@ -3778,9 +3930,53 @@ impl MoePagerSession {
                 ),
             }
         }
-        if !self.print_stats {
+        if !self.print_stats && !self.cpu_assist_enabled {
             return;
         }
+        if self.cpu_assist_enabled {
+            let mut gemv = self.cpu_assist_gemv_us.clone();
+            gemv.sort_unstable();
+            let gemv_total: u64 = gemv.iter().copied().sum();
+            let p95 = gemv
+                .get((gemv.len() * 95).div_ceil(100).saturating_sub(1))
+                .copied()
+                .unwrap_or(0);
+            let mean = if gemv.is_empty() {
+                0
+            } else {
+                gemv_total / gemv.len() as u64
+            };
+            tracing::info!(
+                "CPUASSIST STATS: probes_layer_steps={} shape_rejected_layer_steps={} policy_skipped_layer_steps={} host_ready_layer_steps={} host_unready_layer_steps={} assisted_layer_steps={} executed_experts={} gemv_fallback_experts={} readback_sync_us_total={} readback_sync_us_max={} cpu_gemv_us_total={} cpu_gemv_us_mean={} cpu_gemv_us_max={} cpu_gemv_us_p95={} merge_wait_us_total=NA merge_wait_us_max=NA extra_dispatch_us_total={:.3}",
+                self.cpu_assist_probes,
+                self.cpu_assist_shape_rejected,
+                self.cpu_assist_policy_skipped,
+                self.cpu_assist_host_ready_candidates,
+                self.cpu_assist_host_unready_candidates,
+                self.cpu_assisted_layer_steps,
+                self.cpu_assisted_experts,
+                self.cpu_assist_gemv_fallback_experts,
+                self.cpu_assist_readback_sync_us_total,
+                self.cpu_assist_readback_sync_us_max,
+                gemv_total,
+                mean,
+                gemv.last().copied().unwrap_or(0),
+                p95,
+                self.cpu_assist_extra_dispatch_ns_total as f64 / 1_000.0,
+            );
+        }
+        tracing::info!(
+            "[moe pager] CPU assist: probes={} shape_candidates={} shape_rejected={} \
+             policy_skipped_gt1_miss={} host_ready_candidates={} host_unready_candidates={} \
+             executed_experts={}",
+            self.cpu_assist_probes,
+            self.cpu_assist_shape_candidates,
+            self.cpu_assist_shape_rejected,
+            self.cpu_assist_policy_skipped,
+            self.cpu_assist_host_ready_candidates,
+            self.cpu_assist_host_unready_candidates,
+            self.cpu_assisted_experts,
+        );
         for p in &self.pools {
             let s = p.pager.stats();
             tracing::info!(
@@ -3809,6 +4005,61 @@ impl MoePagerSession {
                     hs.bytes_read as f64 / GIB_F64,
                 );
             }
+        }
+    }
+
+    pub(crate) fn record_cpu_assisted_experts(&mut self, count: usize) {
+        self.cpu_assisted_experts = self.cpu_assisted_experts.saturating_add(count as u64);
+        self.cpu_assisted_layer_steps = self.cpu_assisted_layer_steps.saturating_add(1);
+    }
+
+    pub(crate) fn record_cpu_assist_gemv_fallback(&mut self, count: usize) {
+        self.cpu_assist_gemv_fallback_experts = self
+            .cpu_assist_gemv_fallback_experts
+            .saturating_add(count as u64);
+    }
+
+    pub(crate) fn record_cpu_assist_readback_sync(&mut self, elapsed: std::time::Duration) {
+        let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.cpu_assist_readback_sync_us_total =
+            self.cpu_assist_readback_sync_us_total.saturating_add(us);
+        self.cpu_assist_readback_sync_us_max = self.cpu_assist_readback_sync_us_max.max(us);
+    }
+
+    pub(crate) fn record_cpu_assist_gemv(&mut self, elapsed: std::time::Duration) {
+        self.cpu_assist_gemv_us
+            .push(elapsed.as_micros().min(u64::MAX as u128) as u64);
+    }
+
+    pub(crate) fn record_cpu_assist_extra_dispatch(&mut self, elapsed: std::time::Duration) {
+        self.cpu_assist_extra_dispatch_ns_total = self
+            .cpu_assist_extra_dispatch_ns_total
+            .saturating_add(elapsed.as_nanos().min(u64::MAX as u128) as u64);
+    }
+
+    pub(crate) fn record_cpu_assist_probe(
+        &mut self,
+        shape_eligible: bool,
+        miss_count: usize,
+        max_miss: usize,
+        host_ready: bool,
+    ) {
+        self.cpu_assist_probes = self.cpu_assist_probes.saturating_add(1);
+        if !shape_eligible {
+            self.cpu_assist_shape_rejected = self.cpu_assist_shape_rejected.saturating_add(1);
+        } else {
+            self.cpu_assist_shape_candidates = self.cpu_assist_shape_candidates.saturating_add(1);
+            if miss_count == 0 || miss_count > max_miss {
+                self.cpu_assist_policy_skipped = self.cpu_assist_policy_skipped.saturating_add(1);
+            }
+        }
+        let policy_allowed = miss_count > 0 && miss_count <= max_miss;
+        if shape_eligible && policy_allowed && host_ready {
+            self.cpu_assist_host_ready_candidates =
+                self.cpu_assist_host_ready_candidates.saturating_add(1);
+        } else if shape_eligible && policy_allowed {
+            self.cpu_assist_host_unready_candidates =
+                self.cpu_assist_host_unready_candidates.saturating_add(1);
         }
     }
 }

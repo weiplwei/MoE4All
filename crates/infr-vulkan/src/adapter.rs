@@ -9211,6 +9211,13 @@ struct PagedStream {
     prefill_uploader: Option<PrefillUploader>,
 }
 
+#[inline]
+fn measure_pager_wait(be_: &VulkanBackend) -> bool {
+    infr_core::pager_profile::active()
+        || be_.cfg().paging.stats
+        || be_.cfg().kernels.vulkan.cpu_assist
+}
+
 impl PagedStream {
     fn ensure_slots(&mut self, slots: usize) {
         debug_assert!(slots >= 2);
@@ -9281,7 +9288,7 @@ impl PagedStream {
             // staging-ring acquisition, so this is exactly the consumer time lost because the
             // async producer had not filled the needed lane yet. Profiling disabled means only
             // the cheap `start()` feature check remains.
-            let wait_t0 = infr_core::pager_profile::start();
+            let wait_t0 = measure_pager_wait(be_).then(std::time::Instant::now);
             let completion = self
                 .prefill_uploader
                 .as_ref()
@@ -9289,7 +9296,7 @@ impl PagedStream {
                 .rx
                 .recv()
                 .map_err(|_| be("Prefill uploader disconnected before layer became ready"))?;
-            if let Some(elapsed) = infr_core::pager_profile::elapsed(wait_t0) {
+            if let Some(elapsed) = wait_t0.map(|t| t.elapsed()) {
                 infr_core::pager_profile::record_staging_wait(elapsed);
             }
             Self::apply_prefill_completion(be_, completion)?;
@@ -9327,7 +9334,8 @@ fn rotate_stream<'a>(
     rec: &mut Option<Recorder<'a>>,
     ps: &mut PagedStream,
 ) -> Result<()> {
-    let acquire_t0 = infr_core::pager_profile::start();
+    let measure_wait = measure_pager_wait(be_);
+    let acquire_t0 = measure_wait.then(std::time::Instant::now);
     let seg = rec
         .take()
         .expect("segment always Some between ops")
@@ -9338,16 +9346,16 @@ fn rotate_stream<'a>(
     ps.half = (ps.half + 1) % ps.pending.len();
     ps.cursor = 0;
     if let Some(prev) = ps.pending[ps.half].take() {
-        let wait_t0 = infr_core::pager_profile::start();
+        let wait_t0 = measure_wait.then(std::time::Instant::now);
         prev.wait().map_err(|e| be(e.to_string()))?;
-        if let Some(elapsed) = infr_core::pager_profile::elapsed(wait_t0) {
+        if let Some(elapsed) = wait_t0.map(|t| t.elapsed()) {
             infr_core::pager_profile::record_staging_wait(elapsed);
         }
     }
     let fresh = be_.recorder()?;
     fresh.seed_barrier();
     *rec = Some(fresh);
-    if let Some(elapsed) = infr_core::pager_profile::elapsed(acquire_t0) {
+    if let Some(elapsed) = acquire_t0.map(|t| t.elapsed()) {
         infr_core::pager_profile::record_staging_acquire(elapsed);
     }
     Ok(())
@@ -9423,7 +9431,12 @@ fn sync_stream<'a>(
     rec: &mut Option<Recorder<'a>>,
     ps: &mut PagedStream,
 ) -> Result<()> {
-    let sync_t0 = infr_core::pager_profile::start();
+    // `paging.stats` also asks for a usable GPU-only readback baseline. Keep the timer off when
+    // both diagnostics and the assist experiment are disabled.
+    let measure_sync = infr_core::pager_profile::active()
+        || be_.cfg().paging.stats
+        || be_.cfg().kernels.vulkan.cpu_assist;
+    let sync_t0 = measure_sync.then(std::time::Instant::now);
     rec.take()
         .expect("segment always Some between ops")
         .finish()
@@ -9433,7 +9446,7 @@ fn sync_stream<'a>(
     ps.tape_cursor = 0;
     clear_frozen_moe_lut_slots(be_);
     *rec = Some(be_.recorder()?);
-    if let Some(elapsed) = infr_core::pager_profile::elapsed(sync_t0) {
+    if let Some(elapsed) = sync_t0.map(|t| t.elapsed()) {
         infr_core::pager_profile::record_paging_sync_wait(elapsed);
     }
     Ok(())
@@ -10477,6 +10490,7 @@ fn execute_paged_moe<'a>(
         if any_miss && (any_hit || shared.is_some()) {
             let mut hit_ids = [0u32; MOE_HIT_FIRST_MAX_SLOTS];
             let mut miss_ids = [0u32; MOE_HIT_FIRST_MAX_SLOTS];
+            let mut miss_slots = [0usize; MOE_HIT_FIRST_MAX_SLOTS];
             let mut hit_count = 0usize;
             let mut miss_count = 0usize;
             for (flat_slot, &expert) in stage_ids.iter().enumerate() {
@@ -10487,9 +10501,97 @@ fn execute_paged_moe<'a>(
                     hit_count += 1;
                 } else {
                     miss_ids[miss_count] = expert;
+                    miss_slots[miss_count] = slot;
                     miss_count += 1;
                 }
             }
+            // CPU assist is a narrow Decode experiment: keep the GPU's resident-hit path, and
+            // compute only the missing experts whose three banks are already resident in host
+            // RAM. Prefill, SSD reads, and unusual MoE semantics stay on Vulkan; a supported
+            // shared expert remains GPU-computed and is combined with routed results below.
+            let cpu_assist_enabled = be_.cfg().kernels.vulkan.cpu_assist;
+            // A shared expert is already evaluated in the GPU hit-first segment. Its result is
+            // combined with routed experts by `moe_accumulate_shared`, so CPU routed misses can
+            // be added afterward without changing shared-expert semantics.
+            let cpu_assist_shape_eligible = cpu_assist_enabled
+                && rows == 1
+                && (hit_count > 0 || shared.is_some())
+                && miss_count > 0
+                && !*fused_gate_up
+                && !*weight_before
+                && down_scale.is_none()
+                && expert_ids.is_none()
+                && graph.desc(*x).dtype == infr_core::DType::F32
+                && matches!(*act, Activation::Silu | Activation::Gelu);
+            // Follow-up A/B policy: default to one miss, with an opt-in cap for controlled tests.
+            let cpu_assist_policy_allowed = cpu_assist_enabled
+                && miss_count > 0
+                && miss_count <= be_.cfg().kernels.vulkan.cpu_assist_max_miss;
+            let host_ready = if cpu_assist_shape_eligible && cpu_assist_policy_allowed {
+                let guard = be_.moe_pager().lock().unwrap();
+                let session = guard.as_ref();
+                session.is_some_and(|session| {
+                    (0..miss_count).all(|i| {
+                        session
+                            .cpu_expert_triplet_ready(gate_id, up_id, down_id, miss_ids[i])
+                            .unwrap_or(false)
+                    })
+                })
+            } else {
+                false
+            };
+            if cpu_assist_enabled && rows == 1 {
+                // Counts every rows==1 MoE layer that reaches this check, including warmup and
+                // measured decode; the graph adapter has no benchmark-phase marker here.
+                if let Some(session) = be_.moe_pager().lock().unwrap().as_mut() {
+                    session.record_cpu_assist_probe(
+                        cpu_assist_shape_eligible,
+                        miss_count,
+                        be_.cfg().kernels.vulkan.cpu_assist_max_miss,
+                        host_ready,
+                    );
+                }
+            }
+            let cpu_assist = cpu_assist_shape_eligible && cpu_assist_policy_allowed && host_ready;
+            // Read the small inputs before submitting the resident-hit segment. The CPU work can
+            // then overlap that segment instead of forcing a second GPU-to-host wait afterward.
+            let cpu_inputs = if cpu_assist {
+                let readback_t0 = std::time::Instant::now();
+                let readback = pooled_usage(
+                    pool,
+                    be_,
+                    "moe_cpu_assist_input",
+                    (ne + n_used) * 4,
+                    BufferUsage::Readback,
+                )?;
+                let hidden_buf = r(*x)?;
+                be_.copy_buffer_ranges(&[
+                    (hidden_buf, 0, pool[&readback].as_ref(), 0, ne * 4),
+                    (
+                        pool[&wts].as_ref(),
+                        0,
+                        pool[&readback].as_ref(),
+                        ne * 4,
+                        n_used * 4,
+                    ),
+                ])
+                .map_err(|e| be(e.to_string()))?;
+                let mut values = vec![0.0f32; ne + n_used];
+                be_.download(
+                    pool[&readback].as_ref(),
+                    bytemuck::cast_slice_mut(&mut values),
+                )
+                .map_err(|e| be(e.to_string()))?;
+                be_.moe_pager()
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .expect("paged execution requires a session")
+                    .record_cpu_assist_readback_sync(readback_t0.elapsed());
+                Some((values[..ne].to_vec(), values[ne..].to_vec()))
+            } else {
+                None
+            };
             if row_hit_masks {
                 let mut ids_and_masks =
                     [0u32; MOE_HIT_FIRST_MAX_SLOTS + 2 * MOE_HIT_FIRST_MAX_ROWS];
@@ -10685,7 +10787,10 @@ fn execute_paged_moe<'a>(
                         first_row_mask_bank,
                     );
                 }
-                promotion_probe = Some(submit_prefill_compute(rec, ps)?);
+                let hit_probe = submit_prefill_compute(rec, ps)?;
+                if !cpu_assist {
+                    promotion_probe = Some(hit_probe);
+                }
                 let fresh = be_.recorder()?;
                 fresh.seed_barrier();
                 fresh.arena_stream_barrier();
@@ -10699,6 +10804,126 @@ fn execute_paged_moe<'a>(
                     MOE_ROW_MASK_NONE
                 };
                 role_batches_preopened = true;
+
+                if let Some((hidden, route_weights)) = cpu_inputs {
+                    let mut cpu_output = vec![0.0f32; ne];
+                    let cpu_result = {
+                        let guard = be_.moe_pager().lock().unwrap();
+                        let session = guard.as_ref().expect("paged execution requires a session");
+                        let mut complete = true;
+                        let mut had_gemv_fallback = false;
+                        let mut gemv_times = Vec::with_capacity(miss_count);
+                        for i in 0..miss_count {
+                            let expert = miss_ids[i];
+                            let slot = miss_slots[i];
+                            let result = session.with_cpu_expert_triplet(
+                                gate_id,
+                                up_id,
+                                down_id,
+                                expert,
+                                |gate, up, down| {
+                                    let gemv_t0 = std::time::Instant::now();
+                                    let q8dot_requested =
+                                        be_.cfg().kernels.vulkan.cpu_assist_gemv == "q8dot";
+                                    let q8dot_used = infr_cpu::moe_expert_ffn(
+                                        &hidden,
+                                        gate,
+                                        gdt,
+                                        up,
+                                        udt,
+                                        down,
+                                        ddt,
+                                        nff,
+                                        *act,
+                                        *swiglu_clamp,
+                                        route_weights[slot],
+                                        q8dot_requested,
+                                        be_.cfg().kernels.vulkan.cpu_assist_threads,
+                                        &mut cpu_output,
+                                    )
+                                    .map_err(|e| be(e.to_string()))?;
+                                    Ok((q8dot_requested && !q8dot_used, gemv_t0.elapsed()))
+                                },
+                            )?;
+                            match result {
+                                Some((fallback, elapsed)) => {
+                                    had_gemv_fallback |= fallback;
+                                    gemv_times.push(elapsed);
+                                }
+                                None => {
+                                    complete = false;
+                                    break;
+                                }
+                            }
+                        }
+                        (complete, had_gemv_fallback, gemv_times)
+                    };
+                    if cpu_result.0 {
+                        {
+                            let mut guard = be_.moe_pager().lock().unwrap();
+                            let session =
+                                guard.as_mut().expect("paged execution requires a session");
+                            session.record_cpu_assisted_experts(miss_count);
+                            if cpu_result.1 {
+                                session.record_cpu_assist_gemv_fallback(miss_count);
+                            }
+                            for elapsed in cpu_result.2 {
+                                session.record_cpu_assist_gemv(elapsed);
+                            }
+                        }
+                        let cpu_output_buf = pooled_usage(
+                            pool,
+                            be_,
+                            "moe_cpu_assist_y",
+                            ne * 4,
+                            BufferUsage::Staging,
+                        )?;
+                        be_.upload(
+                            pool[&cpu_output_buf].as_ref(),
+                            bytemuck::cast_slice(&cpu_output),
+                        )
+                        .map_err(|e| be(e.to_string()))?;
+                        let rec2 = rec.as_ref().expect("fresh segment is present");
+                        let merge_record_t0 = std::time::Instant::now();
+                        let dst_buf = match shared {
+                            Some(shared) => {
+                                let dst_buf = r(shared.dst)?;
+                                rec2.moe_accumulate_shared(
+                                    pool[&ybuf].as_ref(),
+                                    pool[&wts].as_ref(),
+                                    r(shared.gate)?,
+                                    dst_buf,
+                                    ne,
+                                    n_used,
+                                    rows,
+                                );
+                                dst_buf
+                            }
+                            None => {
+                                let dst_buf = r(*dst)?;
+                                rec2.zero(dst_buf, ne);
+                                rec2.moe_accumulate(
+                                    pool[&ybuf].as_ref(),
+                                    pool[&wts].as_ref(),
+                                    dst_buf,
+                                    ne,
+                                    n_used,
+                                    rows,
+                                    false,
+                                );
+                                dst_buf
+                            }
+                        };
+                        rec2.add(dst_buf, pool[&cpu_output_buf].as_ref(), dst_buf, ne);
+                        be_.moe_pager()
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .expect("paged execution requires a session")
+                            .record_cpu_assist_extra_dispatch(merge_record_t0.elapsed());
+                        return Ok(current_layer);
+                    }
+                }
             }
         }
     }

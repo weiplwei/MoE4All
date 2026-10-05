@@ -43,6 +43,7 @@ use kernels::{
     vec_dot_q6k_batch, vec_dot_q8_0, vec_dot_q8_0_32_batch, vec_dot_q8_0_batch, vec_dot_tq1_0,
     vec_dot_tq1_0_batch, vec_dot_tq2_0, vec_dot_tq2_0_batch,
 };
+pub use moe::moe_expert_ffn;
 use moe::{expert_acts_kind, expert_gemm_range, ActsKind, ExpertActs};
 use quant::{quantize_q8, quantize_q8_32, Q8x32, Q8};
 #[cfg(target_arch = "x86_64")]

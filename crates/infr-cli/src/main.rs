@@ -527,6 +527,10 @@ enum Cmd {
         /// Emit `[{"avg_ts": X}]` (same shape as `llama-bench -o json`) for scripted comparison.
         #[arg(long)]
         json: bool,
+        /// Compare greedy token IDs with CPU assist disabled/enabled at short and 8k context.
+        /// The file contents are encoded with the model tokenizer; generation is fixed at 64 tokens.
+        #[arg(long, value_name = "PROMPT_FILE")]
+        parity: Option<PathBuf>,
         /// Shared device/config flags: `--dev` (Vulkan/metal/cpu), `-u`/`--ubatch`, `-t`/`--threads`
         /// (`--ctx` is accepted too; it just sets INFR_CTX).
         #[command(flatten)]
@@ -883,6 +887,7 @@ fn dispatch(cmd: Cmd, cfg: &Arc<Config>, specified: &PartialConfig) -> anyhow::R
             reps,
             ngl,
             json,
+            parity,
             ..
         } => cmd_bench(
             &model,
@@ -894,6 +899,7 @@ fn dispatch(cmd: Cmd, cfg: &Arc<Config>, specified: &PartialConfig) -> anyhow::R
             reps,
             ngl,
             json,
+            parity.as_deref(),
             cfg,
         ),
         Cmd::Compare {
@@ -2679,6 +2685,7 @@ fn cmd_bench(
     reps: usize,
     ngl: usize,
     json: bool,
+    parity: Option<&Path>,
     cfg: &Arc<Config>,
 ) -> anyhow::Result<()> {
     // `--dev`/`-u`/`-t` reached the engine before the model loads: `--dev` through this `cfg`
@@ -2773,6 +2780,17 @@ fn cmd_bench(
     // `VulkanBackend::new_with` when it picks the physical device; the prefill chunk
     // (`-u`/`device.ubatch`) rides the same config. Nothing to set here — straight to the seam.
     let model = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), cfg.clone())?;
+    if let Some(prompt_file) = parity {
+        if !matches!(backend, Backend::Vulkan(_)) {
+            anyhow::bail!("--parity currently requires the Vulkan backend");
+        }
+        let report = run_bench_parity(&model, prompt_file)?;
+        watch.check()?;
+        if !report {
+            anyhow::bail!("CPU assist parity failed: generated token IDs differ");
+        }
+        return Ok(());
+    }
     let (samples, placement) =
         model.bench_vulkan(n_prompt, n_gen, depth, synthetic_depth, pg, reps)?;
     let reported_depth = synthetic_depth.unwrap_or(depth);
@@ -2814,6 +2832,48 @@ fn cmd_bench(
         Some(&placement),
     );
     Ok(())
+}
+
+fn run_bench_parity(model: &infr_llama::SeamModel, prompt_file: &Path) -> anyhow::Result<bool> {
+    let prompt_text = std::fs::read_to_string(prompt_file)
+        .with_context(|| format!("read parity prompt {}", prompt_file.display()))?;
+    let prompt_ids = model.encode(&prompt_text)?;
+    if prompt_ids.is_empty() {
+        anyhow::bail!("parity prompt tokenized to an empty sequence");
+    }
+
+    let mut all_equal = true;
+    for depth in [0usize, 8192] {
+        let prompt: Vec<u32> = if depth == 0 {
+            prompt_ids.clone()
+        } else {
+            (0..depth)
+                .map(|i| prompt_ids[i % prompt_ids.len()])
+                .collect()
+        };
+        let mut outputs = Vec::with_capacity(2);
+        for assist in [false, true] {
+            let mut ecfg = (**model.cfg()).clone();
+            ecfg.kernels.vulkan.cpu_assist = assist;
+            ecfg.kernels.vulkan.cpu_assist_gemv = if assist { "q8dot" } else { "raw" }.into();
+            let generated = model.generate_vulkan_ids_with_engine_config(
+                Arc::new(ecfg),
+                &prompt,
+                64,
+                |_| {},
+            )?;
+            println!(
+                "PARITY depth={depth} cpu_assist={assist} generated={} first_token_argmax={} first_logits_top5=unavailable",
+                generated.len(),
+                generated.first().copied().unwrap_or_default(),
+            );
+            outputs.push(generated);
+        }
+        let equal = outputs[0] == outputs[1];
+        println!("PARITY depth={depth} token_ids_equal={equal}");
+        all_equal &= equal;
+    }
+    Ok(all_equal)
 }
 
 /// The MTP-spec-decode measurement `infr bench` reports alongside the baseline tg rate (issue #33,
@@ -5469,6 +5529,7 @@ mod tests {
             reps: 3,
             ngl: 999,
             json: false,
+            parity: None,
             device: device_opts(None),
         }
     }
@@ -5501,6 +5562,16 @@ mod tests {
         assert_eq!(synthetic_depth, Some(100000));
         assert_eq!(n_prompt, 0);
         assert_eq!(n_gen, 128);
+    }
+
+    #[test]
+    fn bench_parses_parity_prompt_file() {
+        let cli =
+            Cli::try_parse_from(["infr", "bench", "--parity", "prompt.txt", "model.gguf"]).unwrap();
+        let Some(Cmd::Bench { parity, .. }) = cli.cmd else {
+            panic!("expected bench command");
+        };
+        assert_eq!(parity.as_deref(), Some(Path::new("prompt.txt")));
     }
 
     #[test]

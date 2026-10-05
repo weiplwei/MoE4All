@@ -3,15 +3,19 @@
 //! quant-specific batch kernels.
 use crate::bytes_to_f32;
 use crate::kernels::{
-    dot, dot_bf16, dot_f16, vec_dot_q32_batch8, vec_dot_q4k_batch, vec_dot_q4k_batch8,
-    vec_dot_q5_0_32_batch, vec_dot_q5k_batch, vec_dot_q6k_batch, vec_dot_q8_0_32_batch,
-    vec_dot_q8_0_batch,
+    dot, dot_bf16, dot_f16, gated_act_fn, vec_dot_q32_batch8, vec_dot_q4k_batch,
+    vec_dot_q4k_batch8, vec_dot_q5_0_32_batch, vec_dot_q5k_batch, vec_dot_q6k_batch,
+    vec_dot_q8_0_32_batch, vec_dot_q8_0_batch,
 };
-use crate::quant::{Q8x32, Q8};
+use crate::quant::{quantize_q8, quantize_q8_32, Q8x32, Q8};
 #[cfg(target_arch = "x86_64")]
 use crate::repack::q4k_gemm_group;
 use crate::repack::Q4kPack;
+use infr_core::graph::Activation;
 use infr_core::tensor::DType;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Activation batch for [`expert_gemm_range`] — the representation the weight dtype dictates
 /// (see [`expert_acts_kind`]). The staged `Op::MoeFfn` pipeline builds these ONCE per stage
@@ -171,5 +175,328 @@ pub(crate) fn expert_gemm_range(
                 }
             }
         }
+    }
+}
+
+/// Run one already-routed, single-token expert FFN directly from its host-resident weight slices.
+/// `route_weight` is applied to the down output so callers can combine this partial result with a
+/// GPU-computed subset. Router selection and weight normalization remain owned by the caller.
+///
+/// This small-m primitive reuses the CPU backend's expert GEMV kernels without allocating a
+/// second model or invoking the full graph interpreter. Gate/up banks are separate, output-side
+/// routing weights are supported, and `dst` is incremented in place.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_ffn(
+    x: &[f32],
+    gate_weights: &[u8],
+    gate_dtype: DType,
+    up_weights: &[u8],
+    up_dtype: DType,
+    down_weights: &[u8],
+    down_dtype: DType,
+    n_ff_exp: usize,
+    activation: Activation,
+    swiglu_clamp: Option<f32>,
+    route_weight: f32,
+    q8dot: bool,
+    threads: usize,
+    dst: &mut [f32],
+) -> infr_core::Result<bool> {
+    let ne = x.len();
+    if ne == 0 || n_ff_exp == 0 || dst.len() != ne {
+        return Err(infr_core::error::Error::backend(
+            "CPU expert FFN received an empty or mismatched shape",
+        ));
+    }
+    if gate_weights.is_empty()
+        || up_weights.is_empty()
+        || down_weights.is_empty()
+        || !gate_weights.len().is_multiple_of(n_ff_exp)
+        || !up_weights.len().is_multiple_of(n_ff_exp)
+        || !down_weights.len().is_multiple_of(ne)
+    {
+        return Err(infr_core::error::Error::backend(
+            "CPU expert FFN weight slice does not match its output width",
+        ));
+    }
+
+    fn gemv(
+        weights: &[u8],
+        dtype: DType,
+        x: &[f32],
+        out: &mut [f32],
+        q8dot: bool,
+        threads: usize,
+    ) -> bool {
+        let kind = expert_acts_kind(dtype, x.len(), q8dot);
+        let q8 = (kind == ActsKind::Super).then(|| quantize_q8(x));
+        let q8x32 = (kind == ActsKind::Blk32).then(|| quantize_q8_32(x));
+        let acts = match kind {
+            ActsKind::Super => ExpertActs::Super(std::slice::from_ref(q8.as_ref().unwrap())),
+            ActsKind::Blk32 => ExpertActs::Blk32(std::slice::from_ref(q8x32.as_ref().unwrap())),
+            ActsKind::Raw => ExpertActs::Raw(x),
+        };
+        let out_len = out.len();
+        let tiled = out_len / 8 * 8;
+        let mut run = || {
+            out[..tiled]
+                .par_chunks_mut(8)
+                .enumerate()
+                .for_each(|(tile, dst)| {
+                    let o0 = tile * 8;
+                    expert_gemm_range(
+                        weights,
+                        dtype,
+                        x.len(),
+                        out_len,
+                        &acts,
+                        None,
+                        o0,
+                        o0 + 8,
+                        dst,
+                    );
+                });
+            if tiled < out.len() {
+                expert_gemm_range(
+                    weights,
+                    dtype,
+                    x.len(),
+                    out_len,
+                    &acts,
+                    None,
+                    tiled,
+                    out_len,
+                    &mut out[tiled..],
+                );
+            }
+        };
+        if threads == 0 {
+            run();
+        } else {
+            static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+            let pools = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
+            let pool = {
+                let mut pools = pools.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pool) = pools.get(&threads) {
+                    Arc::clone(pool)
+                } else {
+                    let pool = Arc::new(
+                        rayon::ThreadPoolBuilder::new()
+                            .num_threads(threads.max(1))
+                            .thread_name(|i| format!("infr-cpu-assist-{i}"))
+                            .build()
+                            .expect("CPU assist rayon pool creation failed"),
+                    );
+                    pools.insert(threads, Arc::clone(&pool));
+                    pool
+                }
+            };
+            pool.install(run);
+        }
+        kind != ActsKind::Raw
+    }
+
+    let mut gate = vec![0.0f32; n_ff_exp];
+    let mut up = vec![0.0f32; n_ff_exp];
+    let gate_q8 = gemv(gate_weights, gate_dtype, x, &mut gate, q8dot, threads);
+    let up_q8 = gemv(up_weights, up_dtype, x, &mut up, q8dot, threads);
+    for (g, u) in gate.iter_mut().zip(up) {
+        *g = gated_act_fn(activation, swiglu_clamp, *g, u);
+    }
+
+    let mut down = vec![0.0f32; ne];
+    let down_q8 = gemv(down_weights, down_dtype, &gate, &mut down, q8dot, threads);
+    for (dst, value) in dst.iter_mut().zip(down) {
+        *dst += value * route_weight;
+    }
+    Ok(gate_q8 && up_q8 && down_q8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use half::f16;
+
+    fn q8_0_rows(rows: usize, cols: usize) -> Vec<u8> {
+        assert!(cols.is_multiple_of(32));
+        let mut bytes = Vec::with_capacity(rows * (cols / 32) * 34);
+        for row in 0..rows {
+            for block in 0..cols / 32 {
+                let scale = f16::from_f32(0.01 + (row % 5) as f32 * 0.001);
+                bytes.extend_from_slice(&scale.to_bits().to_le_bytes());
+                for i in 0..32 {
+                    let q = ((row * 7 + block * 3 + i * 5) % 31) as i8 - 15;
+                    bytes.push(q as u8);
+                }
+            }
+        }
+        bytes
+    }
+
+    fn q4k_rows(rows: usize, cols: usize) -> Vec<u8> {
+        assert!(cols.is_multiple_of(256));
+        let mut bytes = Vec::with_capacity(rows * (cols / 256) * 144);
+        for row in 0..rows {
+            for block in 0..cols / 256 {
+                bytes.extend_from_slice(&f16::from_f32(0.05).to_bits().to_le_bytes());
+                bytes.extend_from_slice(&f16::from_f32(0.01).to_bits().to_le_bytes());
+                bytes.extend([0x11; 12]);
+                for i in 0..128 {
+                    let lo = ((row + block + i) % 16) as u8;
+                    let hi = ((row * 3 + block + i * 5) % 16) as u8;
+                    bytes.push(lo | (hi << 4));
+                }
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn q8dot_q4k_expert_ffn_stays_within_activation_quantization_tolerance() {
+        let ne = 256;
+        let nff = 256;
+        let gate = q4k_rows(nff, ne);
+        let up = q4k_rows(nff, ne);
+        let down = q4k_rows(ne, nff);
+        assert!(crate::bytes_to_f32(&gate[..144], DType::Q4K)
+            .iter()
+            .any(|v| *v != 0.0));
+        let x: Vec<f32> = (0..ne).map(|i| (i as f32 + 1.0) / ne as f32).collect();
+        let mut raw = vec![0.0f32; ne];
+        let mut q8dot = vec![0.0f32; ne];
+        assert!(!moe_expert_ffn(
+            &x,
+            &gate,
+            DType::Q4K,
+            &up,
+            DType::Q4K,
+            &down,
+            DType::Q4K,
+            nff,
+            Activation::Silu,
+            None,
+            0.75,
+            false,
+            1,
+            &mut raw,
+        )
+        .unwrap());
+        assert!(moe_expert_ffn(
+            &x,
+            &gate,
+            DType::Q4K,
+            &up,
+            DType::Q4K,
+            &down,
+            DType::Q4K,
+            nff,
+            Activation::Silu,
+            None,
+            0.75,
+            true,
+            1,
+            &mut q8dot,
+        )
+        .unwrap());
+        let reference_scale = raw.iter().copied().map(f32::abs).fold(0.0, f32::max);
+        let max_error = raw
+            .iter()
+            .zip(&q8dot)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            reference_scale > 0.0,
+            "synthetic Q4_K expert should produce a nonzero output; raw={:?}",
+            &raw[..8]
+        );
+        assert!(
+            max_error <= reference_scale * 2e-2 + 1e-5,
+            "max_abs_error={max_error} ref_scale={reference_scale}"
+        );
+    }
+
+    #[test]
+    fn q8dot_single_expert_tracks_raw_and_reports_fallback() {
+        let ne = 32;
+        let nff = 32;
+        let gate = q8_0_rows(nff, ne);
+        let up = q8_0_rows(nff, ne);
+        let down = q8_0_rows(ne, nff);
+        let x: Vec<f32> = (0..ne).map(|i| (i as f32 - 15.0) / 16.0).collect();
+        let mut raw = vec![0.0f32; ne];
+        let mut q8 = vec![0.0f32; ne];
+        let raw_fast = moe_expert_ffn(
+            &x,
+            &gate,
+            DType::Q8_0,
+            &up,
+            DType::Q8_0,
+            &down,
+            DType::Q8_0,
+            nff,
+            Activation::Silu,
+            None,
+            0.75,
+            false,
+            1,
+            &mut raw,
+        )
+        .unwrap();
+        let q8_used = moe_expert_ffn(
+            &x,
+            &gate,
+            DType::Q8_0,
+            &up,
+            DType::Q8_0,
+            &down,
+            DType::Q8_0,
+            nff,
+            Activation::Silu,
+            None,
+            0.75,
+            true,
+            1,
+            &mut q8,
+        )
+        .unwrap();
+        assert!(!raw_fast);
+        assert!(q8_used);
+        let reference_scale = raw.iter().copied().map(f32::abs).fold(0.0, f32::max);
+        let max_error = raw
+            .iter()
+            .zip(&q8)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            max_error <= reference_scale * 2e-2 + 1e-5,
+            "max_abs_error={max_error} ref_scale={reference_scale}"
+        );
+    }
+
+    #[test]
+    fn q8dot_unsupported_float_dtype_falls_back_to_raw() {
+        let ne = 8;
+        let nff = 8;
+        let weights = vec![0u8; nff * ne * 4];
+        let down = vec![0u8; ne * nff * 4];
+        let mut dst = vec![0.0; ne];
+        let used = moe_expert_ffn(
+            &vec![1.0; ne],
+            &weights,
+            DType::F32,
+            &weights,
+            DType::F32,
+            &down,
+            DType::F32,
+            nff,
+            Activation::Silu,
+            None,
+            1.0,
+            true,
+            1,
+            &mut dst,
+        )
+        .unwrap();
+        assert!(!used);
     }
 }
