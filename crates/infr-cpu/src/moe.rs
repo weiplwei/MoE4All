@@ -3,9 +3,10 @@
 //! quant-specific batch kernels.
 use crate::bytes_to_f32;
 use crate::kernels::{
-    dot, dot_bf16, dot_f16, gated_act_fn, vec_dot_q32_batch8, vec_dot_q4k_batch,
-    vec_dot_q4k_batch8, vec_dot_q5_0_32_batch, vec_dot_q5k_batch, vec_dot_q6k_batch,
-    vec_dot_q8_0_32_batch, vec_dot_q8_0_batch,
+    dot, dot_bf16, dot_f16, gated_act_fn, vec_dot_iq2s_batch, vec_dot_iq3s_batch,
+    vec_dot_iq4nl_32_batch, vec_dot_q32_batch8, vec_dot_q4k_batch, vec_dot_q4k_batch8,
+    vec_dot_q5_0_32_batch, vec_dot_q5k_batch, vec_dot_q6k_batch, vec_dot_q8_0_32_batch,
+    vec_dot_q8_0_batch,
 };
 use crate::quant::{quantize_q8, quantize_q8_32, Q8x32, Q8};
 #[cfg(target_arch = "x86_64")]
@@ -45,11 +46,17 @@ pub(crate) enum ActsKind {
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn expert_acts_kind(dt: DType, in_f: usize, int8_ok: bool) -> ActsKind {
     if int8_ok
-        && matches!(dt, DType::Q4K | DType::Q6K | DType::Q8_0 | DType::Q5K)
+        && matches!(
+            dt,
+            DType::Q4K | DType::Q6K | DType::Q8_0 | DType::Q5K | DType::Iq2S | DType::Iq3S
+        )
         && in_f.is_multiple_of(256)
     {
         ActsKind::Super
-    } else if int8_ok && matches!(dt, DType::Q8_0 | DType::Q5_0) && in_f.is_multiple_of(32) {
+    } else if int8_ok
+        && matches!(dt, DType::Q8_0 | DType::Q5_0 | DType::Iq4Nl)
+        && in_f.is_multiple_of(32)
+    {
         ActsKind::Blk32
     } else {
         ActsKind::Raw
@@ -88,6 +95,8 @@ pub(crate) fn expert_gemm_range(
                     DType::Q6K => vec_dot_q6k_batch(row, q8s, in_f, col),
                     DType::Q8_0 => vec_dot_q8_0_batch(row, q8s, in_f, col),
                     DType::Q5K => vec_dot_q5k_batch(row, q8s, in_f, col),
+                    DType::Iq2S => vec_dot_iq2s_batch(row, q8s, in_f, col),
+                    DType::Iq3S => vec_dot_iq3s_batch(row, q8s, in_f, col),
                     _ => unreachable!("Super acts imply a 256-super-block quant dtype"),
                 }
             };
@@ -123,11 +132,13 @@ pub(crate) fn expert_gemm_range(
                 match dt {
                     DType::Q8_0 => vec_dot_q8_0_32_batch(row, q8s, in_f, col),
                     DType::Q5_0 => vec_dot_q5_0_32_batch(row, q8s, in_f, col),
-                    _ => unreachable!("Blk32 acts imply Q8_0/Q5_0"),
+                    DType::Iq4Nl => vec_dot_iq4nl_32_batch(row, q8s, in_f, col),
+                    _ => unreachable!("Blk32 acts imply Q8_0/Q5_0 or Iq4Nl"),
                 }
             };
-            // Both Q8_0 and Q5_0 ride the interleaved 8-row tile (old fast path 2).
-            let tiled_end = out_f / 8 * 8;
+            // Q8_0 and Q5_0 ride the interleaved 8-row tile (old fast path 2);
+            // Iq4Nl has no batch8 twin yet, so it stays per-row.
+            let tiled_end = if dt == DType::Iq4Nl { 0 } else { out_f / 8 * 8 };
             let mut o = o0;
             while o + 8 <= o1.min(tiled_end) {
                 let cols = &mut out_t[(o - o0) * count..(o - o0 + 8) * count];
@@ -292,6 +303,12 @@ pub fn moe_expert_ffn(
                 }
             };
             pool.install(run);
+        }
+        if q8dot && kind == ActsKind::Raw && std::env::var_os("INFR_CPUASSIST_DBG").is_some() {
+            eprintln!(
+                "CPUASSIST DBG raw-fallback dtype={dtype:?} in_f={} out_f={out_len}",
+                x.len()
+            );
         }
         kind != ActsKind::Raw
     }
